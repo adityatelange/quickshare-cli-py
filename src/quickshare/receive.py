@@ -116,6 +116,18 @@ def build_payload_received_ack(payload_id: int, offset: int) -> bytes:
     ).SerializeToString()
 
 
+def build_keep_alive(seq_num: int) -> bytes:
+    """An OfflineFrame KEEP_ALIVE. Android closes a connection after 30 s
+    without a frame from the receiver, and a long file sends none."""
+    return off_pb2.OfflineFrame(
+        version=off_pb2.OfflineFrame.Version.V1,
+        v1=off_pb2.V1Frame(
+            type=off_pb2.V1Frame.FrameType.KEEP_ALIVE,
+            keep_alive=off_pb2.KeepAliveFrame(ack=False, seq_num=seq_num),
+        ),
+    ).SerializeToString()
+
+
 def build_connection_response_frame(accept: bool) -> list[bytes]:
     """The sharing_nearby (application-level) accept/reject response -- distinct from
     build_connection_response_accept, which is the earlier transport-level ConnectionResponse."""
@@ -191,6 +203,40 @@ def wrap_offline_bytes_payload(sharing_frame_bytes: bytes) -> list[bytes]:
         ),
     )
     return [data_frame.SerializeToString(), terminator.SerializeToString()]
+
+
+class KeepAliveSender:
+    """Sends a KEEP_ALIVE every interval_seconds on its own thread, so they
+    flow while the reading thread is busy, from start() until stop()."""
+
+    def __init__(self, session: "ReceiveSession", interval_seconds: float) -> None:
+        self._session = session
+        self._interval = interval_seconds
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="quickshare-keepalive", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        seq_num = 0
+        while not self._stop_event.wait(self._interval):
+            seq_num += 1
+            try:
+                self._session.send_offline_frame(build_keep_alive(seq_num))
+            except OSError as exc:
+                # The reading thread sees the lost connection and reports it.
+                debug.log("receive", f"keep-alive stopped: {exc}")
+                return
+            debug.log("receive", f"-> KEEP_ALIVE seq_num={seq_num}")
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            # Bounded: a write stuck on a peer that stopped reading must not
+            # hold up the receiver (the thread is a daemon).
+            self._thread.join(timeout=self._interval)
 
 
 PARTIAL_SUFFIX = ".part"
