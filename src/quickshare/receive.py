@@ -10,6 +10,7 @@ the application-level protocol (introduction, accept/reject, paired-key).
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -115,6 +116,18 @@ def build_payload_received_ack(payload_id: int, offset: int) -> bytes:
     ).SerializeToString()
 
 
+def build_keep_alive(seq_num: int) -> bytes:
+    """An OfflineFrame KEEP_ALIVE. Android closes a connection after 30 s
+    without a frame from the receiver, and a long file sends none."""
+    return off_pb2.OfflineFrame(
+        version=off_pb2.OfflineFrame.Version.V1,
+        v1=off_pb2.V1Frame(
+            type=off_pb2.V1Frame.FrameType.KEEP_ALIVE,
+            keep_alive=off_pb2.KeepAliveFrame(ack=False, seq_num=seq_num),
+        ),
+    ).SerializeToString()
+
+
 def build_connection_response_frame(accept: bool) -> list[bytes]:
     """The sharing_nearby (application-level) accept/reject response -- distinct from
     build_connection_response_accept, which is the earlier transport-level ConnectionResponse."""
@@ -190,6 +203,40 @@ def wrap_offline_bytes_payload(sharing_frame_bytes: bytes) -> list[bytes]:
         ),
     )
     return [data_frame.SerializeToString(), terminator.SerializeToString()]
+
+
+class KeepAliveSender:
+    """Sends a KEEP_ALIVE every interval_seconds on its own thread, so they
+    flow while the reading thread is busy, from start() until stop()."""
+
+    def __init__(self, session: "ReceiveSession", interval_seconds: float) -> None:
+        self._session = session
+        self._interval = interval_seconds
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="quickshare-keepalive", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        seq_num = 0
+        while not self._stop_event.wait(self._interval):
+            seq_num += 1
+            try:
+                self._session.send_offline_frame(build_keep_alive(seq_num))
+            except OSError as exc:
+                # The reading thread sees the lost connection and reports it.
+                debug.log("receive", f"keep-alive stopped: {exc}")
+                return
+            debug.log("receive", f"-> KEEP_ALIVE seq_num={seq_num}")
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            # Bounded: a write stuck on a peer that stopped reading must not
+            # hold up the receiver (the thread is a daemon).
+            self._thread.join(timeout=self._interval)
 
 
 PARTIAL_SUFFIX = ".part"
@@ -332,6 +379,7 @@ class ReceiveSession:
     texts_by_payload_id: dict = field(default_factory=dict)
     _bytes_reassembly: dict = field(default_factory=dict)  # payload_id -> bytearray
     _offer_accepted: bool = field(default=False, repr=False)
+    _send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def handle_encrypted_frame(self, secure_message_bytes: bytes) -> Optional[list[Path] | str]:
         """Feed one encrypted OfflineFrame off the wire. Returns a list of completed
@@ -412,7 +460,7 @@ class ReceiveSession:
                         "receive",
                         f"payload_id={header.id} ended early at {incoming.bytes_written}/{incoming.size} bytes",
                     )
-                self.channel_send(self.channel.encrypt(build_payload_received_ack(header.id, incoming.bytes_written)))
+                self.send_offline_frame(build_payload_received_ack(header.id, incoming.bytes_written))
                 return self._completion_result()
         return None
 
@@ -424,7 +472,7 @@ class ReceiveSession:
             f"<- TEXT payload_id={incoming_text.payload_id} type={incoming_text.type_name} "
             f"({len(payload_bytes)} bytes)",
         )
-        self.channel_send(self.channel.encrypt(build_payload_received_ack(incoming_text.payload_id, len(payload_bytes))))
+        self.send_offline_frame(build_payload_received_ack(incoming_text.payload_id, len(payload_bytes)))
         if self.on_text is not None:
             self.on_text(incoming_text)
         return self._completion_result()
@@ -514,7 +562,7 @@ class ReceiveSession:
         for payload_id, incoming in self.files_by_payload_id.items():
             if not incoming.complete:
                 try:
-                    self.channel_send(self.channel.encrypt(build_payload_canceled(payload_id)))
+                    self.send_offline_frame(build_payload_canceled(payload_id))
                 except Exception:
                     pass  # best-effort notification; we're tearing the connection down regardless
                 incoming.discard()
@@ -528,6 +576,14 @@ class ReceiveSession:
 
     def _send_frames(self, offline_frames: list[bytes]) -> None:
         for frame_bytes in offline_frames:
+            self.send_offline_frame(frame_bytes)
+
+    def send_offline_frame(self, frame_bytes: bytes) -> None:
+        """Encrypt one OfflineFrame and write it. The lock covers both steps:
+        encrypt() takes the next sequence number, and the peer rejects
+        messages that arrive out of sequence, so a frame sent from another
+        thread must not slip in between a seq being taken and its send."""
+        with self._send_lock:
             self.channel_send(self.channel.encrypt(frame_bytes))
 
     # Set by the server glue: given a fully-encrypted SecureMessage, write it

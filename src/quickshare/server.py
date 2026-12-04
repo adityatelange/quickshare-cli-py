@@ -32,6 +32,7 @@ from quickshare.receive import (
     SENDER_CANCELED,
     IncomingFile,
     IncomingText,
+    KeepAliveSender,
     ReceiveSession,
     build_connection_response_accept,
 )
@@ -47,6 +48,9 @@ _STARTUP_REANNOUNCE_COUNT = 5
 _STARTUP_REANNOUNCE_INTERVAL_SECONDS = 2.0
 
 _VIRTUAL_IFACE_PREFIXES = ("vmnet", "docker", "br-", "veth", "virbr", "lo")
+
+# Used when the peer announces no keep-alive interval (Android sends its own every 5 s).
+DEFAULT_KEEP_ALIVE_INTERVAL_SECONDS = 5.0
 
 
 def pick_ipv4_address(preferred_iface: str | None) -> str:
@@ -94,11 +98,23 @@ def _read_offline_frame_plaintext(sock: socket.socket) -> off_pb2.OfflineFrame:
     return frame
 
 
-def _run_handshake(sock: socket.socket) -> tuple[SecureChannel, str]:
+def keep_alive_interval_seconds(request: off_pb2.ConnectionRequestFrame) -> float:
+    """The peer's announced keep-alive interval, or the default."""
+    if request.keep_alive_interval_millis > 0:
+        return request.keep_alive_interval_millis / 1000
+    return DEFAULT_KEEP_ALIVE_INTERVAL_SECONDS
+
+
+def _run_handshake(sock: socket.socket) -> tuple[SecureChannel, str, float]:
     connection_request_frame = _read_offline_frame_plaintext(sock)
     if connection_request_frame.v1.type != off_pb2.V1Frame.FrameType.CONNECTION_REQUEST:
         raise ukey2.Ukey2Error("expected ConnectionRequest as the first frame")
-    debug.log("server", "<- ConnectionRequest")
+    request = connection_request_frame.v1.connection_request
+    debug.log(
+        "server",
+        f"<- ConnectionRequest (keep-alive interval {request.keep_alive_interval_millis} ms, "
+        f"timeout {request.keep_alive_timeout_millis} ms; 0 = not announced)",
+    )
 
     client_init_bytes = framing.recv_frame(sock)
 
@@ -133,7 +149,7 @@ def _run_handshake(sock: socket.socket) -> tuple[SecureChannel, str]:
         send_hmac_key=keys.send_hmac_key,
         recv_hmac_key=keys.recv_hmac_key,
     )
-    return channel, keys.pin
+    return channel, keys.pin, keep_alive_interval_seconds(request)
 
 
 class TransferOutcome:
@@ -159,7 +175,7 @@ def _handle_connection(
     """Returns (outcome, completed_file_paths). completed_file_paths is only
     populated when outcome == TransferOutcome.COMPLETED."""
     with sock:
-        channel, pin = _run_handshake(sock)
+        channel, pin, keep_alive_interval = _run_handshake(sock)
         # Announced only now, after a real ConnectionRequest + UKEY2 handshake:
         # Windows' discovery opens (and instantly drops) connections to us just
         # to check reachability while merely LISTING devices, and printing
@@ -179,6 +195,8 @@ def _handle_connection(
             channel_send=lambda payload: framing.send_frame(sock, payload),
         )
         session.start()
+        keep_alive = KeepAliveSender(session, keep_alive_interval)
+        keep_alive.start()
 
         try:
             while True:
@@ -199,6 +217,8 @@ def _handle_connection(
             print("\nCanceling transfer...", file=sys.stderr)
             session.cancel()
             return TransferOutcome.CANCELED, None
+        finally:
+            keep_alive.stop()
 
 
 class _Advertiser:
