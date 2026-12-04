@@ -10,6 +10,7 @@ the application-level protocol (introduction, accept/reject, paired-key).
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -332,6 +333,7 @@ class ReceiveSession:
     texts_by_payload_id: dict = field(default_factory=dict)
     _bytes_reassembly: dict = field(default_factory=dict)  # payload_id -> bytearray
     _offer_accepted: bool = field(default=False, repr=False)
+    _send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def handle_encrypted_frame(self, secure_message_bytes: bytes) -> Optional[list[Path] | str]:
         """Feed one encrypted OfflineFrame off the wire. Returns a list of completed
@@ -412,7 +414,7 @@ class ReceiveSession:
                         "receive",
                         f"payload_id={header.id} ended early at {incoming.bytes_written}/{incoming.size} bytes",
                     )
-                self.channel_send(self.channel.encrypt(build_payload_received_ack(header.id, incoming.bytes_written)))
+                self.send_offline_frame(build_payload_received_ack(header.id, incoming.bytes_written))
                 return self._completion_result()
         return None
 
@@ -424,7 +426,7 @@ class ReceiveSession:
             f"<- TEXT payload_id={incoming_text.payload_id} type={incoming_text.type_name} "
             f"({len(payload_bytes)} bytes)",
         )
-        self.channel_send(self.channel.encrypt(build_payload_received_ack(incoming_text.payload_id, len(payload_bytes))))
+        self.send_offline_frame(build_payload_received_ack(incoming_text.payload_id, len(payload_bytes)))
         if self.on_text is not None:
             self.on_text(incoming_text)
         return self._completion_result()
@@ -514,7 +516,7 @@ class ReceiveSession:
         for payload_id, incoming in self.files_by_payload_id.items():
             if not incoming.complete:
                 try:
-                    self.channel_send(self.channel.encrypt(build_payload_canceled(payload_id)))
+                    self.send_offline_frame(build_payload_canceled(payload_id))
                 except Exception:
                     pass  # best-effort notification; we're tearing the connection down regardless
                 incoming.discard()
@@ -528,6 +530,14 @@ class ReceiveSession:
 
     def _send_frames(self, offline_frames: list[bytes]) -> None:
         for frame_bytes in offline_frames:
+            self.send_offline_frame(frame_bytes)
+
+    def send_offline_frame(self, frame_bytes: bytes) -> None:
+        """Encrypt one OfflineFrame and write it. The lock covers both steps:
+        encrypt() takes the next sequence number, and the peer rejects
+        messages that arrive out of sequence, so a frame sent from another
+        thread must not slip in between a seq being taken and its send."""
+        with self._send_lock:
             self.channel_send(self.channel.encrypt(frame_bytes))
 
     # Set by the server glue: given a fully-encrypted SecureMessage, write it
